@@ -25,6 +25,9 @@ private:
     int32_t remain_time;        // CPU time remaining until terminated
     int32_t total_time;         // total CPU time for all bursts
     uint64_t launch_time;       // actual time in ms (since epoch) that process was 'launched'
+    uint64_t completion_time;   // actual time in ms (since epoch) that process finished
+    uint32_t current_burst_remaining; // remaining time in current burst
+    uint64_t last_update_time;  // last update time in ms
     // you are welcome to add other private data fields here if you so choose
 
 public:
@@ -43,6 +46,11 @@ public:
     double getCpuTime() const;
     double getRemainingTime() const;
     double getTotalRunTime() const;
+    int32_t getTurnTimeMs() const;
+    int32_t getWaitTimeMs() const;
+    int32_t getCpuTimeMs() const;
+    int32_t getRemainingTimeMs() const;
+    uint64_t getCompletionTime() const;
 
     void setBurstStartTime(uint64_t current_time);
     void setState(State new_state, uint64_t current_time);

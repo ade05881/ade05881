@@ -5,17 +5,20 @@
 #include <chrono>
 #include <thread>
 #include <mutex>
+#include <algorithm>
+#include <sstream>
 #include <ncurses.h>
 #include "configreader.h"
 #include "process.h"
 
-// Shared data for all cores
 typedef struct SchedulerData {
     std::mutex queue_mutex;
     ScheduleAlgorithm algorithm;
     uint32_t context_switch;
     uint32_t time_slice;
+    uint8_t num_cores;
     std::list<Process*> ready_queue;
+    std::vector<Process*> running_processes;
     bool all_terminated;
 } SchedulerData;
 
@@ -24,129 +27,303 @@ void printProcessOutput(std::vector<Process*>& processes);
 std::string makeProgressString(double percent, uint32_t width);
 uint64_t currentTime();
 std::string processStateToString(Process::State state);
+void enqueueReadyProcess(SchedulerData *data, Process *process);
+void maybePreemptForPriority(SchedulerData *data, Process *process, uint64_t current_time);
 
 int main(int argc, char *argv[])
 {
-    // Ensure user entered a command line parameter for configuration file name
     if (argc < 2)
     {
         std::cerr << "Error: must specify configuration file" << std::endl;
         exit(EXIT_FAILURE);
     }
 
-    // Declare variables used throughout main
     int i;
     SchedulerData *shared_data = new SchedulerData();
     std::vector<Process*> processes;
 
-    // Read configuration file for scheduling simulation
     SchedulerConfig *config = scr::readConfigFile(argv[1]);
-
-    // Store number of cores in local variable for future access
     uint8_t num_cores = config->cores;
 
-    // Store configuration parameters in shared data object
     shared_data->algorithm = config->algorithm;
     shared_data->context_switch = config->context_switch;
     shared_data->time_slice = config->time_slice;
+    shared_data->num_cores = num_cores;
+    shared_data->running_processes.assign(num_cores, NULL);
     shared_data->all_terminated = false;
 
-    // Create processes
     uint64_t start = currentTime();
     for (i = 0; i < config->num_processes; i++)
     {
         Process *p = new Process(config->processes[i], start);
         processes.push_back(p);
-        // If process should be launched immediately, add to ready queue
-        if (p->getState() == Process::State::Ready)
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(shared_data->queue_mutex);
+        for (i = 0; i < config->num_processes; i++)
         {
-            shared_data->ready_queue.push_back(p);
+            if (processes[i]->getState() == Process::State::Ready)
+            {
+                enqueueReadyProcess(shared_data, processes[i]);
+            }
         }
     }
 
-    // Free configuration data from memory
     scr::deleteConfig(config);
 
-    // Launch 1 scheduling thread per cpu core
     std::thread *schedule_threads = new std::thread[num_cores];
     for (i = 0; i < num_cores; i++)
     {
         schedule_threads[i] = std::thread(coreRunProcesses, i, shared_data);
     }
 
-    // Main thread work goes here
     initscr();
-    while (!(shared_data->all_terminated))
+    noecho();
+    curs_set(0);
+
+    while (true)
     {
-        // Do the following:
-        //   - Get current time
-        //   - *Check if any processes need to move from NotStarted to Ready (based on elapsed time), and if so put that process in the ready queue
-        //   - *Check if any processes have finished their I/O burst, and if so put that process back in the ready queue
-        //   - *Check if any running process need to be interrupted (RR time slice expires or newly ready process has higher priority)
-        //     - NOTE: ensure processes are inserted into the ready queue at the proper position based on algorithm
-        //   - Determine if all processes are in the terminated state
-        //   - * = accesses shared data (ready queue), so be sure to use proper synchronization
+        uint64_t current = currentTime();
+        bool all_terminated = true;
 
-        // Maybe simply print progress bar for all procs?
-        printProcessOutput(processes);
+        {
+            std::lock_guard<std::mutex> lock(shared_data->queue_mutex);
 
-        // sleep 50 ms
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            for (i = 0; i < (int)processes.size(); i++)
+            {
+                Process *p = processes[i];
+                Process::State state = p->getState();
 
-        // clear outout
-        erase();
+                if (state == Process::State::NotStarted)
+                {
+                    if (current - start >= (uint64_t)p->getStartTime())
+                    {
+                        p->setState(Process::State::Ready, current);
+                        enqueueReadyProcess(shared_data, p);
+                        maybePreemptForPriority(shared_data, p, current);
+                    }
+                }
+                else if (state == Process::State::Ready)
+                {
+                    p->updateProcess(current);
+                }
+                else if (state == Process::State::IO)
+                {
+                    p->updateProcess(current);
+                    if (p->getState() == Process::State::Ready)
+                    {
+                        enqueueReadyProcess(shared_data, p);
+                        maybePreemptForPriority(shared_data, p, current);
+                    }
+                }
+
+                if (p->getState() != Process::State::Terminated)
+                {
+                    all_terminated = false;
+                }
+            }
+
+            shared_data->all_terminated = all_terminated;
+            erase();
+            printProcessOutput(processes);
+        }
+
+        if (all_terminated)
+        {
+            break;
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 
-
-    // wait for threads to finish
     for (i = 0; i < num_cores; i++)
     {
         schedule_threads[i].join();
     }
 
-    // print final statistics (use `printw()` for each print, and `refresh()` after all prints)
-    //  - CPU utilization
-    //  - Throughput
-    //     - Average for first 50% of processes finished
-    //     - Average for second 50% of processes finished
-    //     - Overall average
-    //  - Average turnaround time
-    //  - Average waiting time
+    erase();
 
+    uint64_t total_elapsed_ms = 0;
+    uint64_t total_cpu_time_ms = 0;
+    double avg_turnaround = 0.0;
+    double avg_wait = 0.0;
+    std::vector<uint64_t> completion_times;
 
-    // Clean up before quitting program
-    processes.clear();
+    for (i = 0; i < (int)processes.size(); i++)
+    {
+        Process *p = processes[i];
+        total_cpu_time_ms += p->getCpuTimeMs();
+        avg_turnaround += p->getTurnaroundTime();
+        avg_wait += p->getWaitTime();
+        completion_times.push_back(p->getCompletionTime() - start);
+        if (p->getCompletionTime() > 0 && p->getCompletionTime() - start > total_elapsed_ms)
+        {
+            total_elapsed_ms = p->getCompletionTime() - start;
+        }
+    }
+
+    std::sort(completion_times.begin(), completion_times.end());
+
+    double total_elapsed_sec = (total_elapsed_ms > 0) ? (double) total_elapsed_ms / 1000.0 : 0.0;
+    double cpu_util = 0.0;
+    double throughput = 0.0;
+    if (total_elapsed_ms > 0)
+    {
+        cpu_util = ((double) total_cpu_time_ms / ((double) total_elapsed_ms * num_cores)) * 100.0;
+        throughput = (double) processes.size() / total_elapsed_sec;
+    }
+
+    int first_count = (int) completion_times.size() / 2;
+    if (first_count == 0)
+    {
+        first_count = (int) completion_times.size();
+    }
+    int second_count = (int) completion_times.size() - first_count;
+
+    double first_half_throughput = throughput;
+    double second_half_throughput = throughput;
+
+    if (!completion_times.empty())
+    {
+        double first_half_sec = (double) completion_times[first_count - 1] / 1000.0;
+        if (first_half_sec > 0.0)
+        {
+            first_half_throughput = (double) first_count / first_half_sec;
+        }
+
+        if (second_count > 0)
+        {
+            double second_half_sec = (double) (completion_times.back() - completion_times[first_count - 1]) / 1000.0;
+            if (second_half_sec > 0.0)
+            {
+                second_half_throughput = (double) second_count / second_half_sec;
+            }
+        }
+    }
+
+    avg_turnaround /= processes.size();
+    avg_wait /= processes.size();
+
+    std::ostringstream final_output;
+    final_output.setf(std::ios::fixed);
+    final_output.precision(2);
+    final_output << "CPU utilization: " << cpu_util << "%\n";
+    final_output << "Throughput: " << throughput << " processes/second\n";
+    final_output << "Average for first 50%: " << first_half_throughput << " processes/second\n";
+    final_output << "Average for second 50%: " << second_half_throughput << " processes/second\n";
+    final_output << "Overall average: " << throughput << " processes/second\n";
+    final_output << "Average turnaround time: " << avg_turnaround << " seconds\n";
+    final_output << "Average waiting time: " << avg_wait << " seconds\n";
+
+    printw("%s", final_output.str().c_str());
+    refresh();
+
+    for (i = 0; i < (int)processes.size(); i++)
+    {
+        delete processes[i];
+    }
+    delete[] schedule_threads;
+    delete shared_data;
+
     endwin();
+    std::cout << final_output.str();
 
     return 0;
 }
 
 void coreRunProcesses(uint8_t core_id, SchedulerData *shared_data)
 {
-    // Work to be done by each core idependent of the other cores
-    // Repeat until all processes in terminated state:
-    //   - *Get process at front of ready queue
-    //   - IF READY QUEUE WAS NOT EMPTY
-    //    - Wait context switching load time
-    //    - Simulate the processes running (i.e. sleep for short bits, e.g. 5 ms, and call the processes `updateProcess()` method)
-    //      until one of the following:
-    //      - CPU burst time has elapsed
-    //      - Interrupted (RR time slice has elapsed or process preempted by higher priority process)
-    //   - Place the process back in the appropriate queue
-    //      - I/O queue if CPU burst finished (and process not finished) -- no actual queue, simply set state to IO
-    //      - Terminated if CPU burst finished and no more bursts remain -- set state to Terminated
-    //      - *Ready queue if interrupted (be sure to modify the CPU burst time to now reflect the remaining time)
-    //   - Wait context switching save time
-    //  - IF READY QUEUE WAS EMPTY
-    //   - Wait short bit (i.e. sleep 5 ms)
-    //  - * = accesses shared data (ready queue), so be sure to use proper synchronization
+    while (true)
+    {
+        Process *p = NULL;
+
+        {
+            std::lock_guard<std::mutex> lock(shared_data->queue_mutex);
+            if (shared_data->all_terminated)
+            {
+                return;
+            }
+
+            if (!shared_data->ready_queue.empty())
+            {
+                p = shared_data->ready_queue.front();
+                shared_data->ready_queue.pop_front();
+            }
+        }
+
+        if (p == NULL)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(shared_data->context_switch));
+
+        uint64_t run_start = currentTime();
+        {
+            std::lock_guard<std::mutex> lock(shared_data->queue_mutex);
+            p->updateProcess(run_start);
+            p->setCpuCore(core_id);
+            p->setState(Process::State::Running, run_start);
+            p->setBurstStartTime(run_start);
+            shared_data->running_processes[core_id] = p;
+        }
+
+        while (true)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+            bool still_running = false;
+            {
+                std::lock_guard<std::mutex> lock(shared_data->queue_mutex);
+                uint64_t now = currentTime();
+
+                if (p->getState() == Process::State::Running)
+                {
+                    p->updateProcess(now);
+
+                    if (shared_data->algorithm == ScheduleAlgorithm::RR &&
+                        p->getState() == Process::State::Running &&
+                        now - run_start >= shared_data->time_slice)
+                    {
+                        p->interrupt();
+                        p->setState(Process::State::Ready, now);
+                    }
+                }
+
+                still_running = (p->getState() == Process::State::Running);
+            }
+
+            if (!still_running)
+            {
+                break;
+            }
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(shared_data->context_switch));
+
+        {
+            std::lock_guard<std::mutex> lock(shared_data->queue_mutex);
+            uint64_t now = currentTime();
+            p->updateProcess(now);
+            p->setCpuCore(-1);
+            shared_data->running_processes[core_id] = NULL;
+
+            if (p->getState() == Process::State::Ready)
+            {
+                enqueueReadyProcess(shared_data, p);
+                p->interruptHandled();
+            }
+        }
+    }
 }
 
 void printProcessOutput(std::vector<Process*>& processes)
 {
-    printw("|   PID | Priority |    State    | Core |               Progress               |\n"); // 36 chars for prog
+    printw("|   PID | Priority |    State    | Core |               Progress               |\n");
     printw("+-------+----------+-------------+------+--------------------------------------+\n");
-    for (int i = 0; i < processes.size(); i++)
+    for (int i = 0; i < (int)processes.size(); i++)
     {
         if (processes[i]->getState() != Process::State::NotStarted)
         {
@@ -167,6 +344,15 @@ void printProcessOutput(std::vector<Process*>& processes)
 
 std::string makeProgressString(double percent, uint32_t width)
 {
+    if (percent < 0.0)
+    {
+        percent = 0.0;
+    }
+    if (percent > 1.0)
+    {
+        percent = 1.0;
+    }
+
     uint32_t n_chars = percent * width;
     std::string progress_bar(n_chars, '#');
     progress_bar.resize(width, ' ');
@@ -205,4 +391,80 @@ std::string processStateToString(Process::State state)
             break;
     }
     return str;
+}
+
+void enqueueReadyProcess(SchedulerData *data, Process *process)
+{
+    if (process == NULL || process->getState() != Process::State::Ready)
+    {
+        return;
+    }
+
+    for (std::list<Process*>::iterator it = data->ready_queue.begin(); it != data->ready_queue.end(); ++it)
+    {
+        if (*it == process)
+        {
+            return;
+        }
+    }
+
+    if (data->algorithm == ScheduleAlgorithm::FCFS || data->algorithm == ScheduleAlgorithm::RR)
+    {
+        data->ready_queue.push_back(process);
+        return;
+    }
+
+    if (data->algorithm == ScheduleAlgorithm::SJF)
+    {
+        std::list<Process*>::iterator it = data->ready_queue.begin();
+        while (it != data->ready_queue.end() &&
+               (*it)->getRemainingTimeMs() <= process->getRemainingTimeMs())
+        {
+            ++it;
+        }
+        data->ready_queue.insert(it, process);
+        return;
+    }
+
+    std::list<Process*>::iterator it = data->ready_queue.begin();
+    while (it != data->ready_queue.end() &&
+           ((*it)->getPriority() < process->getPriority() ||
+           ((*it)->getPriority() == process->getPriority())))
+    {
+        ++it;
+    }
+    data->ready_queue.insert(it, process);
+}
+
+void maybePreemptForPriority(SchedulerData *data, Process *process, uint64_t current_time)
+{
+    if (data->algorithm != ScheduleAlgorithm::PP || process == NULL)
+    {
+        return;
+    }
+
+    Process *victim = NULL;
+    for (int i = 0; i < (int)data->running_processes.size(); i++)
+    {
+        Process *running = data->running_processes[i];
+        if (running != NULL &&
+            running->getState() == Process::State::Running &&
+            running->getPriority() > process->getPriority())
+        {
+            if (victim == NULL ||
+                running->getPriority() > victim->getPriority() ||
+                (running->getPriority() == victim->getPriority() &&
+                 running->getBurstStartTime() > victim->getBurstStartTime()))
+            {
+                victim = running;
+            }
+        }
+    }
+
+    if (victim != NULL)
+    {
+        victim->updateProcess(current_time);
+        victim->interrupt();
+        victim->setState(Process::State::Ready, current_time);
+    }
 }

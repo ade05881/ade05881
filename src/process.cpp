@@ -30,6 +30,10 @@ Process::Process(ProcessDetails details, uint64_t current_time)
         total_time += burst_times[i];
     }
     remain_time = total_time;
+    completion_time = 0;
+    burst_start_time = current_time;
+    current_burst_remaining = (state == State::Ready) ? burst_times[0] : 0;
+    last_update_time = current_time;
 }
 
 Process::~Process()
@@ -89,7 +93,7 @@ double Process::getCpuTime() const
 
 double Process::getTotalRunTime() const
 {
-    return (double)remain_time / 1000.0;
+    return (double)total_time / 1000.0;
 }
 
 double Process::getRemainingTime() const
@@ -107,8 +111,20 @@ void Process::setState(State new_state, uint64_t current_time)
     if (state == State::NotStarted && new_state == State::Ready)
     {
         launch_time = current_time;
+        current_burst_remaining = burst_times[0];
+    }
+    if (new_state == State::Running)
+    {
+        current_burst_remaining = burst_times[current_burst];
+        burst_start_time = current_time;
+    }
+    if (new_state == State::IO)
+    {
+        current_burst_remaining = burst_times[current_burst];
+        burst_start_time = current_time;
     }
     state = new_state;
+    last_update_time = current_time;
 }
 
 void Process::setCpuCore(int8_t core_num)
@@ -128,8 +144,87 @@ void Process::interruptHandled()
 
 void Process::updateProcess(uint64_t current_time)
 {
-    // use `current_time` to update turnaround time, wait time, burst times, 
-    // cpu time, and remaining time
+    uint64_t delta = current_time - last_update_time;
+    last_update_time = current_time;
+
+    if (state == State::NotStarted || state == State::Terminated)
+    {
+        return;
+    }
+
+    turn_time = current_time - launch_time;
+
+    if (state == State::Ready)
+    {
+        wait_time += delta;
+        return;
+    }
+
+    if (state == State::Running)
+    {
+        uint32_t used = (delta > current_burst_remaining) ? current_burst_remaining : (uint32_t)delta;
+        cpu_time += used;
+        remain_time -= used;
+        current_burst_remaining -= used;
+        burst_times[current_burst] = current_burst_remaining;
+
+        if (current_burst_remaining == 0)
+        {
+            if (current_burst + 1 < num_bursts)
+            {
+                current_burst++;
+                state = State::IO;
+                current_burst_remaining = burst_times[current_burst];
+                burst_start_time = current_time;
+            }
+            else
+            {
+                state = State::Terminated;
+                completion_time = current_time;
+                turn_time = current_time - launch_time;
+            }
+        }
+        return;
+    }
+
+    if (state == State::IO)
+    {
+        uint32_t used = (delta > current_burst_remaining) ? current_burst_remaining : (uint32_t)delta;
+        current_burst_remaining -= used;
+        burst_times[current_burst] = current_burst_remaining;
+
+        if (current_burst_remaining == 0)
+        {
+            current_burst++;
+            state = State::Ready;
+            current_burst_remaining = burst_times[current_burst];
+        }
+    }
+}
+
+int32_t Process::getTurnTimeMs() const
+{
+    return turn_time;
+}
+
+int32_t Process::getWaitTimeMs() const
+{
+    return wait_time;
+}
+
+int32_t Process::getCpuTimeMs() const
+{
+    return cpu_time;
+}
+
+int32_t Process::getRemainingTimeMs() const
+{
+    return remain_time;
+}
+
+uint64_t Process::getCompletionTime() const
+{
+    return completion_time;
 }
 
 void Process::updateBurstTime(int burst_idx, uint32_t new_time)
